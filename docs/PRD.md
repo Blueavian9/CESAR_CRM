@@ -75,20 +75,22 @@ Schema/routes are otherwise unchanged from ARCHITECTURE.md's original data model
 **Goal:** Replace Bolt Database (and the previously-planned Supabase) with Clerk (auth) + Neon (Postgres) as the backend; establish the org/role/tenant-isolation model everything else depends on.
 
 **Scope**
-- **Known state as of EPIC 1:** existing `/properties` UI and dashboard KPI cards currently render hardcore mock data, not live queries - this epic's first acceptance criterion (live Neon counts, real queries) directly replaces that. Confirm `/tenants`, `/leases`, `/payments` for the same pattern before their owning epics begin. 
+- **Known state at the start of Epic 1:** existing `/properties` UI and dashboard KPI cards currently render hardcoded mock data, not live queries — this epic's first acceptance criterion (live Neon counts, real queries) directly replaces that. Confirm `/tenants`, `/leases`, `/payments` for the same pattern before their owning epics begin.
 
 - Provision Neon project; confirm connection pooling setup (Neon's pooler vs. direct connection) for serverless/Vercel deployment
 - Recreate `users`, `organizations` tables in Neon; wire Clerk webhook (`user.created`) → create matching `users`/`organizations` rows, no orphaned Clerk users
+- **Webhook behavior as built** (`api/webhooks/clerk.ts`): verifies the Svix signature on the raw body, handles only `user.created`, and creates the organization and the user (`role = manager`) in one atomic SQL statement. A duplicate delivery (unique violation on `clerk_user_id`) is treated as success so Clerk retries are idempotent; a DB failure returns 500 so Clerk retries. It uses the owner connection (`DATABASE_URL`), the one path RLS does not protect.
+- **Known webhook gaps (decide before launch):** a Clerk user with no email (phone-only signup) returns 400 and would be an orphaned Clerk user; every signup currently creates a *new* organization plus a manager, so tenant invitations (Epic 9) need a different flow.
 - Role model: `admin`, `manager`, `tenant` — stored on the `users` row, resolved via Clerk's session/JWT claims or a DB lookup keyed by `clerk_user_id`
 - Implement the isolation mechanism decided in §2: Postgres RLS, with the API layer setting `app.current_org_id` via `set_config(..., true)` inside each request's transaction. Schema + policies live in `db/migrations/001_schema_and_rls.sql`.
 - Build the thin API layer (Vercel serverless functions recommended, matching existing Vite/React deploy target) that all client data access routes through — no direct client-to-Neon queries
 - Login/signup/forgot-password/tenant-login flows working end-to-end against Clerk, with the API layer correctly resolving org/role on every request
 
 **Acceptance Criteria**
-- [ ] A brand-new Clerk signup creates an `organizations` row + `users` row with `role = manager`, no orphaned Clerk users
+- [x] A brand-new Clerk signup creates an `organizations` row + `users` row with `role = manager`, no orphaned Clerk users (verified 2026-12-01: Clerk-created test user → webhook delivered → 1 org + 1 manager row in Neon)
 - [ ] A tenant user can authenticate but is blocked — at the API/query layer, not just by routing — from any `/properties`, `/settings`, etc. data
-- [ ] No Bolt SDK or Supabase SDK imports remain anywhere in the codebase (`grep -rE "bolt|supabase" src/` returns nothing)
-- [ ] The chosen isolation mechanism (RLS-with-session-context vs. query-layer scoping) is documented in this file and has at least one automated test proving cross-org access fails
+- [x] No Bolt SDK or Supabase SDK imports remain anywhere in the codebase (`grep -rE "bolt|supabase" src/` returns nothing) (verified 2026-12-01: grep returned empty)
+- [x] The isolation mechanism is documented in this file (§2: Postgres RLS + per-request `app.current_org_id`) and has an automated test proving cross-org access fails (`scripts/test-rls-isolation.mjs`, 12/12 passing as `app_user`)
 
 **Dependencies:** None — this blocks everything else.
 
@@ -101,6 +103,8 @@ Schema/routes are otherwise unchanged from ARCHITECTURE.md's original data model
 - Dashboard KPI cards (properties, active leases, vacant units, overdue payments) — real queries through the API layer, not placeholders
 - Properties list/filter, create/edit, property detail with Overview/Units/Tenants/Financials/Maintenance/Documents/Settings tabs (tabs can stub until their owning epic lands)
 - Units CRUD nested under properties, vacancy status tracking
+- Replace the hardcoded mock data on the dashboard, properties, tenants, leases, and payments pages with real API calls; do not build new features on the mock arrays
+- Replace the hardcoded user header (name/role) with the authenticated user's real data
 
 **Acceptance Criteria**
 - [ ] KPI cards reflect live Neon counts, scoped to the logged-in org
@@ -208,6 +212,8 @@ Schema/routes are otherwise unchanged from ARCHITECTURE.md's original data model
 
 **Scope**
 - `/tenant-portal`: dashboard, my lease, payment history, pay rent (integration-ready stub), submit/view maintenance requests, documents, messages
+- Tenant invitation flow: a tenant must join an existing organization with `role = tenant`, not trigger the new-org-plus-manager path the Epic 1 signup webhook uses
+- Close the schema gap in `users_isolation`: today a tenant-role user can read every user in their org; restrict it so tenants see only their own row (and whatever they legitimately need)
 
 **Acceptance Criteria**
 - [ ] Every query on this portal is provably scoped by the API layer to the authenticated tenant's own records — write an actual test for this (RLS-context test or query-scoping test, per whichever mechanism Epic 1 settled on), don't rely on UI filtering
@@ -320,7 +326,7 @@ Schema/routes are otherwise unchanged from ARCHITECTURE.md's original data model
 ### Epic 18 — Deployment & Launch
 **Goal:** Production cutover.
 
-**Scope:** Environment config (Neon prod branch, Clerk prod instance, R2 prod bucket, secrets), CI/CD pipeline, rollback plan, launch checklist tying back to Epic 17's test suite.
+**Scope:** Environment config (Neon prod branch, Clerk prod instance, R2 prod bucket, secrets), CI/CD pipeline, rollback plan, launch checklist tying back to Epic 17's test suite. Clerk is currently a development instance; a production instance with new keys is required before launch. Vercel Hobby is non-commercial, so revisit hosting before any paid use.
 
 **Dependencies:** Epic 17
 
