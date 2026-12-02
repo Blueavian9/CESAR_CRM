@@ -95,7 +95,7 @@ async function seed() {
     );
     seeded.tenants.push(tenantRowA.rows[0].id, tenantRowB.rows[0].id);
 
-    return { orgAId, orgBId };
+    return { orgAId, orgBId, managerClerkId: `rls_test_manager_${tag}` };
   } finally {
     owner.release();
   }
@@ -149,7 +149,7 @@ async function runAsAppUser(orgId, role, fn) {
 
 async function main() {
   console.log("Seeding test data as neondb_owner...");
-  const { orgAId, orgBId } = await seed();
+  const { orgAId, orgBId, managerClerkId } = await seed();
 
   try {
     console.log(
@@ -220,7 +220,7 @@ async function main() {
     });
 
     console.log(
-      "\n[4] organizations/users — org-scoped, but NOT tenant-blocked (per current design):",
+      "\n[4] organizations/users — tenant blocked, app is read-only:",
     );
     await runAsAppUser(orgAId, "tenant", async (client) => {
       const orgs = await client.query(`select id from organizations`);
@@ -229,21 +229,39 @@ async function main() {
         orgs.rows.length === 1 && orgs.rows[0].id === orgAId,
         "organizations: tenant sees only their own org row",
       );
-      assert(
-        users.rows.length >= 1,
-        "users: tenant role is not blocked from users table (matches deferred-to-app-layer design)",
-      );
+      assert(users.rows.length === 0, "users: tenant role sees zero rows");
+
+      let changed = 0;
+      try {
+        const res = await client.query(`update users set role = 'admin'`);
+        changed = res.rowCount;
+      } catch (err) {
+        if (err.code !== "42501") throw err; // 42501 = permission denied
+      }
+      assert(changed === 0, "users: tenant cannot change roles");
     });
+
     await runAsAppUser(orgAId, "manager", async (client) => {
+      const users = await client.query(`select id from users`);
       const orgs = await client.query(
         `select id from organizations where id = $1`,
         [orgBId],
       );
+      assert(users.rows.length === 2, "users: manager sees own org's users");
       assert(
         orgs.rows.length === 0,
         "organizations: org A manager cannot see org B's org row",
       );
     });
+
+    console.log("\n[5] Login lookup works before org context is set:");
+    const found = await appPool.query(`select * from auth_lookup_user($1)`, [
+      managerClerkId,
+    ]);
+    assert(
+      found.rows.length === 1 && found.rows[0].organization_id === orgAId,
+      "auth_lookup_user: app_user can resolve a caller's org",
+    );
   } finally {
     console.log("\nCleaning up seeded data as neondb_owner...");
     await cleanup();
