@@ -1,3 +1,8 @@
+import { verifyToken } from '@clerk/backend';
+import { neon } from '@neondatabase/serverless';
+
+export const sql = neon(process.env.DATABASE_URL_APP!);
+
 export async function getCaller(request: Request) {
   const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];
   if (!token) {
